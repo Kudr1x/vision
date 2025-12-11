@@ -9,50 +9,69 @@ import threading
 from threading import Lock
 from datetime import datetime
 
-from checkers_ai.game import CheckersGame
-from checkers_ai.play import CheckersAI
+# ==================== НАСТРОЙКИ ПУТЕЙ ====================
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+TEST_PHOTO_DIR = os.path.join(BASE_DIR, 'test_photo')
+MODEL_PATH = os.path.join(BASE_DIR, 'checkers_ai', 'tars', 'little', 'model_iter_500.tar')
+
+# Подключение модулей игры и AI
+try:
+    from checkers_ai.game import CheckersGame
+    from checkers_ai.play import CheckersAI
+except ImportError:
+    from game import CheckersGame
+    from play import CheckersAI
+
+
+# ==========================================
+# ЧАСТЬ 0: MAPPING
+# ==========================================
+class BoardMapper:
+    def __init__(self):
+        # 0 = Белые внизу
+        # 2 = Черные внизу
+        self.rotation_k = 0
+
+    def set_rotation(self, k):
+        self.rotation_k = k % 4
+
+    def get_ai_board(self, raw_board):
+        return np.rot90(raw_board, k=self.rotation_k)
+
+    def invert_move_coords(self, start_pos, end_pos):
+        s_r, s_c = start_pos
+        e_r, e_c = end_pos
+        for _ in range(self.rotation_k):
+            s_r, s_c = s_c, 8 - 1 - s_r
+            e_r, e_c = e_c, 8 - 1 - e_r
+        return (s_r, s_c), (e_r, e_c)
 
 
 # ==========================================
 # ЧАСТЬ 1: VISION ENGINE
 # ==========================================
-
 class CheckersVision:
     def __init__(self, config=None):
-        self.mser = cv2.MSER.create(delta=8, min_area=60, max_area=2000)
+        self.mser = cv2.MSER_create(delta=8, min_area=60, max_area=2000)
         self.output_size = (600, 600)
-
         self.config = {
-            'min_radius': 5,
-            'max_radius': 40,
-            'cluster_distance': 15,
-            'center_ring_radius': 3,
-            'inner_ring_distance': 9,
-            'outer_ring_distance': 22,
-            'ring_sample_radius': 2,
-            'white_threshold': 20,
-            'black_threshold': 20,
-            'king_threshold': 30,
-            'board_margin': 10,
-            'enable_board_check': True,
-            'show_grid': True,
-            'show_labels': True
+            'min_radius': 5, 'max_radius': 40, 'cluster_distance': 15,
+            'center_ring_radius': 3, 'inner_ring_distance': 9, 'outer_ring_distance': 22,
+            'ring_sample_radius': 2, 'white_threshold': 20, 'black_threshold': 20,
+            'king_threshold': 30, 'board_margin': 10, 'enable_board_check': True,
+            'show_grid': True, 'show_labels': True
         }
-        if config:
-            self.config.update(config)
+        if config: self.config.update(config)
 
     def update_config(self, new_config):
         self.config.update(new_config)
 
     def process(self, image, corners):
-        if image is None or len(corners) != 4:
-            return image, []
-
+        if image is None or len(corners) != 4: return image, []
         try:
             warped = self._warp_perspective(image, corners)
             vis_img = warped.copy()
-            gray = cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY)
-            gray = cv2.GaussianBlur(gray, (3, 3), 0)
+            gray = cv2.GaussianBlur(cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY), (3, 3), 0)
 
             regions, _ = self.mser.detectRegions(gray)
             candidates = []
@@ -62,26 +81,21 @@ class CheckersVision:
                     candidates.append(np.array([x, y]))
 
             detected_checkers = self._cluster_candidates(candidates)
-
             checkers_data = []
+
             for checker in detected_checkers:
                 cx, cy = int(checker[0]), int(checker[1])
-
                 if self.config['enable_board_check']:
                     margin = self.config['board_margin']
-                    if cx < margin or cx > 600 - margin or cy < margin or cy > 600 - margin:
-                        continue
+                    if cx < margin or cx > 600 - margin or cy < margin or cy > 600 - margin: continue
 
                 color, rank = self._analyze_piece_type(gray, cx, cy)
                 grid_pos = self._get_grid_position(cx, cy)
+                if self.config['enable_board_check'] and grid_pos == "??": continue
 
-                if self.config['enable_board_check'] and grid_pos == "??":
-                    continue
+                checkers_data.append({"pos": grid_pos, "coords": [cx, cy], "color": color, "rank": rank})
 
-                checkers_data.append({
-                    "pos": grid_pos, "coords": [cx, cy], "color": color, "rank": rank
-                })
-
+                # Отрисовка
                 main_color = (0, 255, 0) if color == "white" else (0, 0, 255)
                 thickness = 4 if rank == "king" else 2
                 cv2.circle(vis_img, (cx, cy), 18, main_color, thickness)
@@ -91,12 +105,12 @@ class CheckersVision:
                 cv2.circle(vis_img, (cx, cy), 2, (0, 255, 255), -1)
 
                 if self.config['show_labels']:
+                    # Черная обводка
                     cv2.putText(vis_img, grid_pos, (cx - 15, cy - 25), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3)
-                    cv2.putText(vis_img, grid_pos, (cx - 15, cy - 25), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1)
+                    # Красный текст (BGR: 0, 0, 255)
+                    cv2.putText(vis_img, grid_pos, (cx - 15, cy - 25), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
 
-            if self.config['show_grid']:
-                self._draw_grid_lines(vis_img)
-
+            if self.config['show_grid']: self._draw_grid_lines(vis_img)
             return vis_img, checkers_data
         except Exception as e:
             print(f"Vision Error: {e}")
@@ -118,20 +132,12 @@ class CheckersVision:
         val_ring = get_ring_avg(x, y, self.config['inner_ring_distance'])
         val_body = get_ring_avg(x, y, self.config['outer_ring_distance'])
 
-        white_th = self.config['white_threshold']
-        black_th = self.config['black_threshold']
-        king_th = self.config['king_threshold']
-
-        if val_body > val_ring + white_th:
-            base_color = "white"
-            rank = "king" if val_center > val_ring + king_th else "man"
-        elif val_body < val_ring - black_th:
-            base_color = "black"
-            rank = "king" if val_center < val_ring - king_th else "man"
+        if val_body > val_ring + self.config['white_threshold']:
+            return "white", ("king" if val_center > val_ring + self.config['king_threshold'] else "man")
+        elif val_body < val_ring - self.config['black_threshold']:
+            return "black", ("king" if val_center < val_ring - self.config['king_threshold'] else "man")
         else:
-            base_color = "white" if val_body > 100 else "black"
-            rank = "man"
-        return base_color, rank
+            return ("white" if val_body > 100 else "black"), "man"
 
     def _warp_perspective(self, img, corners):
         src = np.float32(corners)
@@ -154,8 +160,7 @@ class CheckersVision:
 
     def _get_grid_position(self, x, y):
         col, row = int(x // 75), int(y // 75)
-        if 0 <= col < 8 and 0 <= row < 8:
-            return f"{'ABCDEFGH'[col]}{8 - row}"
+        if 0 <= col < 8 and 0 <= row < 8: return f"{'ABCDEFGH'[col]}{8 - row}"
         return "??"
 
     def _draw_grid_lines(self, img):
@@ -165,30 +170,18 @@ class CheckersVision:
 
 
 # ==========================================
-# ЧАСТЬ 2: ИНТЕГРАЦИЯ (AI + CAMERA)
+# ЧАСТЬ 2: ИНТЕГРАЦИЯ
 # ==========================================
 
 def convert_vision_to_board(vision_data):
-    """
-    Переводит данные зрения (список словарей) в numpy-массив 8x8 для game.py
-    Белые (White): 1 (пешка), 2 (дамка)
-    Черные (Black): -1 (пешка), -2 (дамка)
-    """
     board = np.zeros((8, 8))
     for piece in vision_data:
         cx, cy = piece['coords']
-        # Предполагаем, что доска 600x600, клетка 75px
-        c = int(cx // 75)
-        r = int(cy // 75)
-
-        if not (0 <= c < 8 and 0 <= r < 8):
-            continue
-
-        val = 1 if piece['color'] == 'white' else -1
-        if piece['rank'] == 'king':
-            val *= 2
-
-        board[r, c] = val
+        c, r = int(cx // 75), int(cy // 75)
+        if 0 <= c < 8 and 0 <= r < 8:
+            val = 1 if piece['color'] == 'white' else -1
+            if piece['rank'] == 'king': val *= 2
+            board[r, c] = val
     return board
 
 
@@ -202,8 +195,8 @@ class CameraSystem:
         self.cam_id = 0
         self.target_fps = 10
         self.use_static_file = False
-        self.static_filename = "test_photo/1.png"
-        self.test_photo_folder = "test_photo"
+        self.static_filename = "1.png"
+        self.test_photo_folder = TEST_PHOTO_DIR
 
         self.roi_points = []
         self.raw_frame = np.zeros((480, 640, 3), dtype=np.uint8)
@@ -211,35 +204,28 @@ class CameraSystem:
         self.last_data = []
         self.force_reprocess = False
 
-        self.stats = {
-            'white_count': 0,
-            'black_count': 0,
-            'white_kings': 0,
-            'black_kings': 0,
-            'total': 0,
-            'fps': 0
-        }
-
+        self.stats = {'white_count': 0, 'black_count': 0, 'white_kings': 0, 'black_kings': 0, 'total': 0, 'fps': 0}
         self.history = []
         self.max_history = 10
+        self.last_process_time = time.time()
 
         self.vision = CheckersVision()
-        self.last_process_time = time.time()
+        self.mapper = BoardMapper()
 
         # --- ИНИЦИАЛИЗАЦИЯ ИИ ---
         try:
             self.game_logic = CheckersGame()
-            model_path = 'checkers_ai/tars/little/model_iter_500.tar'
+            path = MODEL_PATH
+            if not os.path.exists(path): path = 'checkers_ai/tars/little/model_iter_500.tar'
 
-            if os.path.exists(model_path):
-                print(f"Загрузка модели ИИ: {model_path}...")
-                self.ai = CheckersAI(model_path, self.game_logic)
-                print("AI Engine загружен успешно.")
+            if os.path.exists(path):
+                self.ai = CheckersAI(path, self.game_logic)
+                print(f"AI Model loaded: {path}")
             else:
-                print(f"ВНИМАНИЕ: Файл модели '{model_path}' не найден! ИИ недоступен.")
+                print(f"AI Model NOT found: {path}")
                 self.ai = None
         except Exception as e:
-            print(f"Ошибка инициализации ИИ: {e}")
+            print(f"AI Init Error: {e}")
             self.ai = None
 
     def start(self):
@@ -247,7 +233,6 @@ class CameraSystem:
         self.running = True
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
-        print("Система зрения запущена.")
 
     def stop(self):
         self.running = False
@@ -257,41 +242,38 @@ class CameraSystem:
     def update_config(self, cam_id, fps, filename, mode):
         with self.lock:
             self.target_fps = fps
-            self.static_filename = os.path.join(self.test_photo_folder, filename)
-            need_restart_cam = (mode == 'stream' and cam_id != self.cam_id)
-            self.cam_id = cam_id
+            self.static_filename = filename
+            was_static = self.use_static_file
             self.use_static_file = (mode == 'static')
-
-            if need_restart_cam and self.cap:
-                self.cap.release()
-                self.cap = None
-
-    def update_vision_settings(self, settings):
-        with self.lock:
-            self.vision.update_config(settings)
-        print(f"Настройки Vision обновлены: {settings}")
-
-    def get_vision_settings(self):
-        with self.lock:
-            return self.vision.config.copy()
+            if mode == 'stream':
+                if was_static or cam_id != self.cam_id:
+                    if self.cap: self.cap.release(); self.cap = None
+            self.cam_id = cam_id
 
     def set_roi(self, points):
-        with self.lock:
-            self.roi_points = points
-            print(f"ROI обновлен: {points}")
+        with self.lock: self.roi_points = points
 
-    def trigger_reprocess(self):
+    def update_rotation(self, k):
         with self.lock:
-            self.force_reprocess = True
-        print("Принудительная обработка запущена")
+            self.mapper.set_rotation(k)
+        print(f"Rotation set to {k * 90} degrees")
 
     def get_stats(self):
         with self.lock:
             return self.stats.copy()
 
-    def get_history(self):
+    def get_vision_settings(self):
         with self.lock:
-            return self.history.copy()
+            return self.vision.config.copy()
+
+    def update_vision_settings(self, settings):
+        with self.lock:
+            self.vision.update_config(settings)
+
+    def trigger_reprocess(self):
+        with self.lock:
+            self.force_reprocess = True
+        print("Reprocess triggered")
 
     def save_snapshot(self):
         with self.lock:
@@ -317,72 +299,49 @@ class CameraSystem:
             return filename
 
     def ask_ai_for_move(self, player_color=1):
-        """
-        Спрашивает у ИИ лучший ход.
-        player_color: 1 (белые), -1 (черные)
-        """
-        if not self.ai:
-            return {"error": "Модель ИИ не загружена"}
+        if not self.ai: return {"error": "AI not loaded"}
 
         with self.lock:
             current_data = self.last_data
 
-        # 1. Конвертируем то, что видит камера, в матрицу
-        board_state = convert_vision_to_board(current_data)
+        raw_board = convert_vision_to_board(current_data)
+        ai_board = self.mapper.get_ai_board(raw_board)
 
-        # 2. Спрашиваем ИИ
         try:
             start_time = time.time()
-            best_move = self.ai.get_best_move(board_state, player_color)
+            best_move = self.ai.get_best_move(ai_board, player_color)
             calc_time = round(time.time() - start_time, 2)
 
             if best_move:
-                move_str = []
-                for r, c in best_move:
-                    pos_name = f"{'ABCDEFGH'[c]}{8 - r}"
-                    move_str.append(pos_name)
+                start, end = best_move[0], best_move[-1]
+                real_start, real_end = self.mapper.invert_move_coords(start, end)
 
-                notation = " -> ".join(move_str)
+                def pos_str(r, c):
+                    return f"{'ABCDEFGH'[c]}{8 - r}"
+
+                notation = f"{pos_str(*real_start)} -> {pos_str(*real_end)}"
 
                 return {
                     "status": "success",
-                    "move_coords": best_move,
+                    "move_coords": [real_start, real_end],
+                    "move_coords_ai": best_move,
                     "move_notation": notation,
                     "player": "White" if player_color == 1 else "Black",
                     "calc_time": calc_time
                 }
             else:
-                return {"status": "no_move_found", "message": "Игра окончена или нет ходов"}
-
+                return {"status": "no_move_found", "message": "No moves"}
         except Exception as e:
             return {"status": "error", "message": str(e)}
 
     def _update_stats(self, data):
         white = sum(1 for c in data if c['color'] == 'white')
         black = sum(1 for c in data if c['color'] == 'black')
-        white_k = sum(1 for c in data if c['color'] == 'white' and c['rank'] == 'king')
-        black_k = sum(1 for c in data if c['color'] == 'black' and c['rank'] == 'king')
-
         self.stats = {
-            'white_count': white,
-            'black_count': black,
-            'white_kings': white_k,
-            'black_kings': black_k,
-            'total': len(data),
+            'white_count': white, 'black_count': black, 'total': len(data),
             'fps': round(1.0 / (time.time() - self.last_process_time + 0.001), 1)
         }
         self.last_process_time = time.time()
-
-    def _add_to_history(self, data):
-        entry = {
-            'timestamp': datetime.now().strftime("%H:%M:%S"),
-            'count': len(data),
-            'white': sum(1 for c in data if c['color'] == 'white'),
-            'black': sum(1 for c in data if c['color'] == 'black')
-        }
-        self.history.append(entry)
-        if len(self.history) > self.max_history:
-            self.history.pop(0)
 
     def _loop(self):
         while self.running:
@@ -390,61 +349,50 @@ class CameraSystem:
             frame = None
 
             if self.use_static_file:
-                if os.path.exists(self.static_filename):
-                    frame = cv2.imread(self.static_filename)
-                    if frame is None:
-                        print(f"Ошибка загрузки файла: {self.static_filename}")
-                        frame = np.zeros((600, 800, 3), np.uint8)
-                        cv2.putText(frame, "FILE LOAD ERROR", (50, 50), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+                full_path = os.path.join(self.test_photo_folder, self.static_filename)
+                if os.path.exists(full_path):
+                    frame = cv2.imread(full_path)
                 else:
                     frame = np.zeros((600, 800, 3), np.uint8)
-                    cv2.putText(frame, f"FILE NOT FOUND: {self.static_filename}", (10, 50), cv2.FONT_HERSHEY_SIMPLEX,
-                                0.7, (0, 0, 255), 2)
+                    cv2.putText(frame, "FILE NOT FOUND", (10, 50), 0, 1, (0, 0, 255), 2)
             else:
                 if self.cap is None or not self.cap.isOpened():
-                    self.cap = cv2.VideoCapture(self.cam_id, cv2.CAP_V4L2)
+                    self.cap = cv2.VideoCapture(self.cam_id, cv2.CAP_ANY)
                     if self.cap.isOpened():
                         self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter.fourcc(*'MJPG'))
-                        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-                        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+                        self.cap.set(3, 640);
+                        self.cap.set(4, 480)
                     else:
-                        time.sleep(1)
+                        time.sleep(1);
                         continue
 
                 ret, frame = self.cap.read()
-                if not ret:
-                    frame = np.zeros((480, 640, 3), np.uint8)
-                    cv2.putText(frame, "CAMERA ERROR", (50, 50), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+                if not ret: frame = np.zeros((480, 640, 3), np.uint8)
 
             with self.lock:
                 self.raw_frame = frame.copy()
-                current_roi = self.roi_points.copy()
-                force_flag = self.force_reprocess
-                self.force_reprocess = False
+                roi = self.roi_points.copy()
+                if self.force_reprocess: self.force_reprocess = False
 
-            if len(current_roi) == 4:
-                p_frame, p_data = self.vision.process(frame, current_roi)
+            if len(roi) == 4:
+                p_frame, p_data = self.vision.process(frame, roi)
                 with self.lock:
                     self.processed_frame = p_frame
                     self.last_data = p_data
                     self._update_stats(p_data)
-                    if len(p_data) > 0:
-                        self._add_to_history(p_data)
             else:
                 blank = np.zeros((600, 600, 3), np.uint8)
-                cv2.putText(blank, "WAITING FOR ROI", (180, 300), cv2.FONT_HERSHEY_SIMPLEX, 1, (100, 100, 100), 2)
+                cv2.putText(blank, "WAITING FOR ROI", (180, 300), 0, 1, (100, 100, 100), 2)
                 with self.lock:
                     self.processed_frame = blank
-                    self.last_data = []
 
             elapsed = time.time() - start_time
-            sleep_time = (1.0 / self.target_fps) - elapsed
-            if sleep_time > 0:
-                time.sleep(sleep_time)
+            wait = (1.0 / self.target_fps) - elapsed
+            if wait > 0: time.sleep(wait)
 
 
 # ==========================================
-# ЧАСТЬ 3: ИНТЕРФЕЙС (ОБНОВЛЕННЫЙ)
+# ЧАСТЬ 3: ИНТЕРФЕЙС
 # ==========================================
 
 system = CameraSystem()
@@ -452,12 +400,8 @@ system.start()
 
 
 def get_image_files():
-    folder = 'test_photo'
-    if not os.path.exists(folder):
-        os.makedirs(folder)
-        return []
-    exts = ('.png', '.jpg', '.jpeg')
-    return sorted([f for f in os.listdir(folder) if f.lower().endswith(exts)])
+    if not os.path.exists(TEST_PHOTO_DIR): return []
+    return sorted([f for f in os.listdir(TEST_PHOTO_DIR) if f.lower().endswith(('.png', '.jpg'))])
 
 
 HTML_PAGE = """
@@ -484,8 +428,8 @@ HTML_PAGE = """
         .stat-item { display: flex; flex-direction: column; align-items: center; }
         .stat-label { font-size: 10px; color: #b0b0b0; text-transform: uppercase; font-weight: 500; }
         .stat-value { font-size: 20px; font-weight: bold; color: #00ff00; text-shadow: 0 0 10px rgba(0,255,0,0.3); }
-        .stat-value.white { color: #4fc3f7; text-shadow: 0 0 10px rgba(79,195,247,0.3); }
-        .stat-value.black { color: #ef5350; text-shadow: 0 0 10px rgba(239,83,80,0.3); }
+        .stat-value.white { color: #4fc3f7; }
+        .stat-value.black { color: #ef5350; }
         .panels-container { display: flex; gap: 10px; flex: 1; min-height: 0; }
         .panel { 
             background: #2d2d2d; padding: 10px; border-radius: 6px; border: 1px solid #555;
@@ -510,16 +454,11 @@ HTML_PAGE = """
         button.ctrl-btn:hover { background: #007bff; border-color: #007bff; }
         button.ctrl-btn.success { background: #28a745; border-color: #28a745; }
         button.ctrl-btn.warning { background: #ffc107; color: #000; border-color: #ffc107; }
-        button.ctrl-btn.info { background: #17a2b8; border-color: #17a2b8; }
-        button.ctrl-btn.purple { background: #6f42c1; border-color: #6f42c1; }
         button.ctrl-btn.ai { background: #e83e8c; border-color: #e83e8c; box-shadow: 0 0 10px rgba(232, 62, 140, 0.4); }
         button.ctrl-btn.ai:hover { background: #d63384; box-shadow: 0 0 15px rgba(232, 62, 140, 0.6); }
-
         input, select { padding: 6px; background: #3a3a3a; color: white; border: 1px solid #666; border-radius: 4px; }
         input[type=number] { width: 50px; text-align: center; }
         .separator { width: 1px; height: 20px; background: #666; margin: 0 6px; }
-        .modal { display: none; position: fixed; z-index: 1000; left: 0; top: 0; width: 100%; height: 100%; background-color: rgba(0,0,0,0.92); }
-        .settings-modal-content { background: #2d2d2d; margin: 3% auto; padding: 20px; width: 90%; max-width: 800px; border-radius: 8px; }
     </style>
 </head>
 <body>
@@ -534,6 +473,14 @@ HTML_PAGE = """
                 <select id="file_select" onchange="updateConfig()"></select>
             </span>
             <span class="separator"></span>
+
+            <label>Поворот:</label>
+            <select id="rotation" onchange="setRotation()">
+                <option value="0">Белые внизу (0°)</option>
+                <option value="2">Черные внизу (180°)</option>
+            </select>
+            <span class="separator"></span>
+
             <input type="number" id="cam_id" value="0">
             <input type="number" id="fps" value="10">
             <button class="ctrl-btn" onclick="updateConfig()">OK</button>
@@ -587,6 +534,7 @@ HTML_PAGE = """
 
         fetch('/get_files').then(r=>r.json()).then(files => {
             const s = document.getElementById('file_select');
+            s.innerHTML = "";
             files.forEach(f => { let o = document.createElement('option'); o.value=f; o.innerText=f; s.appendChild(o); });
             toggleModeUI();
             updateConfig();
@@ -599,8 +547,7 @@ HTML_PAGE = """
             btn.disabled = true;
 
             fetch('/ask_ai', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
+                method: 'POST', headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify({player: color})
             })
             .then(r => r.json())
@@ -617,8 +564,7 @@ HTML_PAGE = """
 
         function updateConfig() {
             fetch('/config', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
+                method: 'POST', headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify({
                     mode: document.getElementById('mode').value,
                     filename: document.getElementById('file_select').value,
@@ -628,11 +574,20 @@ HTML_PAGE = """
             });
         }
 
+        function setRotation() {
+            const k = parseInt(document.getElementById('rotation').value);
+            fetch('/set_rotation', {
+                method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({k: k})
+            });
+        }
+
         function forceReprocess() { fetch('/force_reprocess', { method: 'POST' }); }
         function saveSnapshot() { fetch('/save_snapshot', { method: 'POST' }); }
+
         function toggleModeUI() {
-            document.getElementById('file_input_block').style.display = 
-                (document.getElementById('mode').value === 'stream') ? 'none' : 'inline';
+            const isStream = document.getElementById('mode').value === 'stream';
+            document.getElementById('file_input_block').style.display = isStream ? 'none' : 'inline';
         }
 
         setInterval(() => {
@@ -701,13 +656,14 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
                 self.send_header('Content-type', 'text/html; charset=utf-8')
                 self.end_headers()
                 self.wfile.write(HTML_PAGE.encode('utf-8'))
-
             elif self.path == '/get_files':
                 self.send_response(200)
                 self.send_header('Content-type', 'application/json')
                 self.end_headers()
-                self.wfile.write(json.dumps(get_image_files()).encode('utf-8'))
-
+                files = []
+                if os.path.exists(TEST_PHOTO_DIR):
+                    files = sorted([f for f in os.listdir(TEST_PHOTO_DIR) if f.lower().endswith(('.png', '.jpg'))])
+                self.wfile.write(json.dumps(files).encode('utf-8'))
             elif self.path == '/get_data':
                 self.send_response(200)
                 self.send_header('Content-type', 'application/json')
@@ -715,28 +671,18 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
                 with system.lock:
                     data = system.last_data
                 self.wfile.write(json.dumps(data).encode('utf-8'))
-
             elif self.path == '/get_stats':
                 self.send_response(200)
                 self.send_header('Content-type', 'application/json')
                 self.end_headers()
                 stats = system.get_stats()
                 self.wfile.write(json.dumps(stats).encode('utf-8'))
-
-            elif self.path == '/get_history':
-                self.send_response(200)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-                history = system.get_history()
-                self.wfile.write(json.dumps(history).encode('utf-8'))
-
             elif self.path == '/get_vision_settings':
                 self.send_response(200)
                 self.send_header('Content-type', 'application/json')
                 self.end_headers()
                 settings = system.get_vision_settings()
                 self.wfile.write(json.dumps(settings).encode('utf-8'))
-
             elif self.path.startswith('/stream_raw'):
                 with system.lock:
                     img = system.raw_frame
@@ -745,7 +691,6 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
                 self.send_header('Content-type', 'image/jpeg')
                 self.end_headers()
                 self.wfile.write(buf.tobytes())
-
             elif self.path.startswith('/stream_processed'):
                 with system.lock:
                     img = system.processed_frame
@@ -754,7 +699,6 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
                 self.send_header('Content-type', 'image/jpeg')
                 self.end_headers()
                 self.wfile.write(buf.tobytes())
-
         except Exception as e:
             print(f"GET Error: {e}")
 
@@ -764,17 +708,14 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(length)) if length > 0 else {}
 
             if self.path == '/config':
-                system.update_config(data['cam_id'], data['fps'], data['filename'], data['mode'])
-
+                system.update_config(data.get('cam_id', 0), data.get('fps', 10), data.get('filename', ''),
+                                     data.get('mode', 'stream'))
             elif self.path == '/set_roi':
                 system.set_roi(data['points'])
-
-            elif self.path == '/update_vision_settings':
-                system.update_vision_settings(data)
-
+            elif self.path == '/set_rotation':
+                system.update_rotation(int(data.get('k', 0)))
             elif self.path == '/force_reprocess':
                 system.trigger_reprocess()
-
             elif self.path == '/ask_ai':
                 player = int(data.get('player', 1))
                 result = system.ask_ai_for_move(player)
@@ -783,7 +724,6 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(json.dumps(result).encode('utf-8'))
                 return
-
             elif self.path == '/save_snapshot':
                 raw, proc = system.save_snapshot()
                 self.send_response(200)
@@ -791,7 +731,6 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(json.dumps({'raw': raw, 'processed': proc}).encode('utf-8'))
                 return
-
             elif self.path == '/export_data':
                 filename = system.export_data()
                 self.send_response(200)
@@ -799,6 +738,10 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(json.dumps({'filename': filename}).encode('utf-8'))
                 return
+
+            # Legacy support
+            elif self.path == '/update_vision_settings':
+                system.update_vision_settings(data)
 
             self.send_response(200)
             self.end_headers()
@@ -810,9 +753,9 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer): pass
 
 
-print("server started: http://localhost:8000")
-
+print(f"server http://localhost:8000 (PID: {os.getpid()})")
 try:
-    ThreadedHTTPServer(("", 8000), RequestHandler).serve_forever()
+    socketserver.ThreadingTCPServer.allow_reuse_address = True
+    ThreadedHTTPServer(("", 8000), RequestHandler).serve_forever()  # type: ignore
 except KeyboardInterrupt:
     system.stop()
