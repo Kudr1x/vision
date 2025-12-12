@@ -9,18 +9,17 @@ import threading
 from threading import Lock
 from datetime import datetime
 
-# ==================== НАСТРОЙКИ ПУТЕЙ ====================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TEST_PHOTO_DIR = os.path.join(BASE_DIR, 'test_photo')
 MODEL_PATH = os.path.join(BASE_DIR, 'checkers_ai', 'tars', 'little', 'model_iter_500.tar')
 
-# Подключение модулей игры и AI
 try:
     from checkers_ai.game import CheckersGame
     from checkers_ai.play import CheckersAI
 except ImportError:
-    from game import CheckersGame
-    from play import CheckersAI
+    print("Module not found. Running in Vision-only mode.")
+    CheckersGame = None
+    CheckersAI = None
 
 
 # ==========================================
@@ -28,8 +27,6 @@ except ImportError:
 # ==========================================
 class BoardMapper:
     def __init__(self):
-        # 0 = Белые внизу
-        # 2 = Черные внизу
         self.rotation_k = 0
 
     def set_rotation(self, k):
@@ -99,15 +96,15 @@ class CheckersVision:
                 main_color = (0, 255, 0) if color == "white" else (0, 0, 255)
                 thickness = 4 if rank == "king" else 2
                 cv2.circle(vis_img, (cx, cy), 18, main_color, thickness)
+
                 if rank == "king":
                     cv2.circle(vis_img, (cx, cy), 24, (0, 215, 255), 2)
                     cv2.putText(vis_img, "K", (cx + 10, cy + 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 215, 255), 2)
+
                 cv2.circle(vis_img, (cx, cy), 2, (0, 255, 255), -1)
 
                 if self.config['show_labels']:
-                    # Черная обводка
                     cv2.putText(vis_img, grid_pos, (cx - 15, cy - 25), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3)
-                    # Красный текст (BGR: 0, 0, 255)
                     cv2.putText(vis_img, grid_pos, (cx - 15, cy - 25), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
 
             if self.config['show_grid']: self._draw_grid_lines(vis_img)
@@ -202,31 +199,38 @@ class CameraSystem:
         self.raw_frame = np.zeros((480, 640, 3), dtype=np.uint8)
         self.processed_frame = np.zeros((600, 600, 3), dtype=np.uint8)
         self.last_data = []
-        self.force_reprocess = False
 
-        self.stats = {'white_count': 0, 'black_count': 0, 'white_kings': 0, 'black_kings': 0, 'total': 0, 'fps': 0}
-        self.history = []
-        self.max_history = 10
+        self.stats = {'white_count': 0, 'black_count': 0, 'total': 0, 'fps': 0, 'status': 'IDLE'}
         self.last_process_time = time.time()
 
         self.vision = CheckersVision()
         self.mapper = BoardMapper()
 
-        # --- ИНИЦИАЛИЗАЦИЯ ИИ ---
         try:
-            self.game_logic = CheckersGame()
-            path = MODEL_PATH
-            if not os.path.exists(path): path = 'checkers_ai/tars/little/model_iter_500.tar'
-
-            if os.path.exists(path):
-                self.ai = CheckersAI(path, self.game_logic)
-                print(f"AI Model loaded: {path}")
+            if CheckersGame:
+                self.game_logic = CheckersGame()
+                path = MODEL_PATH
+                if not os.path.exists(path): path = 'checkers_ai/tars/little/model_iter_500.tar'
+                if os.path.exists(path):
+                    self.ai = CheckersAI(path, self.game_logic)
+                    print(f"AI Model loaded: {path}")
+                else:
+                    self.ai = None
             else:
-                print(f"AI Model NOT found: {path}")
                 self.ai = None
         except Exception as e:
             print(f"AI Init Error: {e}")
             self.ai = None
+
+        self.auto_active = False
+        self.ai_color = 1
+        self.game_state = "IDLE"
+
+        self.board_stable_start = 0
+        self.prev_board_frame = None
+        self.last_ai_board_state = None
+
+        self.latest_move_data = None
 
     def start(self):
         if self.running: return
@@ -254,26 +258,16 @@ class CameraSystem:
         with self.lock: self.roi_points = points
 
     def update_rotation(self, k):
-        with self.lock:
-            self.mapper.set_rotation(k)
-        print(f"Rotation set to {k * 90} degrees")
+        with self.lock: self.mapper.set_rotation(k)
 
     def get_stats(self):
-        with self.lock:
-            return self.stats.copy()
+        with self.lock: return self.stats.copy()
 
     def get_vision_settings(self):
-        with self.lock:
-            return self.vision.config.copy()
+        with self.lock: return self.vision.config.copy()
 
     def update_vision_settings(self, settings):
-        with self.lock:
-            self.vision.update_config(settings)
-
-    def trigger_reprocess(self):
-        with self.lock:
-            self.force_reprocess = True
-        print("Reprocess triggered")
+        with self.lock: self.vision.update_config(settings)
 
     def save_snapshot(self):
         with self.lock:
@@ -298,9 +292,86 @@ class CameraSystem:
                 json.dump(data, f, indent=2)
             return filename
 
+    def set_auto_mode(self, active, color):
+        with self.lock:
+            self.auto_active = active
+            self.ai_color = int(color)
+            if active:
+                self.game_state = "AI_THINKING" if self.ai_color == 1 else "WAITING_FOR_HUMAN"
+                self.prev_board_frame = None
+                self.board_stable_start = 0
+                self.last_ai_board_state = None  # Сброс памяти последнего хода
+                print(f"Auto Mode: ON. Color: {self.ai_color}. State: {self.game_state}")
+            else:
+                self.game_state = "IDLE"
+                print("Auto Mode: OFF")
+
+    def get_latest_move(self):
+        with self.lock: return self.latest_move_data
+
+    def _process_auto_logic(self, p_data):
+        curr_board = convert_vision_to_board(p_data)
+
+        is_stable = False
+        if self.prev_board_frame is not None and np.array_equal(curr_board, self.prev_board_frame):
+            if self.board_stable_start == 0:
+                self.board_stable_start = time.time()
+            elif time.time() - self.board_stable_start > 2.0:
+                is_stable = True
+        else:
+            self.board_stable_start = time.time()
+
+        self.prev_board_frame = curr_board.copy()
+
+        if self.game_state == "WAITING_FOR_HUMAN":
+            self.stats['status'] = "WAIT HUMAN..." if not is_stable else "WAIT MOVE..."
+
+            if is_stable:
+                if self.last_ai_board_state is not None:
+                    if np.array_equal(curr_board, self.last_ai_board_state):
+                        return
+
+                print("Human move detected. Switch to AI.")
+                self.game_state = "AI_THINKING"
+
+        elif self.game_state == "AI_THINKING":
+            self.stats['status'] = "AI THINKING..."
+            if not self.ai: return
+
+            self.last_ai_board_state = curr_board.copy()
+
+            ai_board = self.mapper.get_ai_board(curr_board)
+            try:
+                best_move = self.ai.get_best_move(ai_board, self.ai_color)
+
+                if best_move:
+                    start, end = best_move[0], best_move[-1]
+                    real_start, real_end = self.mapper.invert_move_coords(start, end)
+
+                    def pos_s(r, c):
+                        return f"{'ABCDEFGH'[c]}{8 - r}"
+
+                    notation = f"{pos_s(*real_start)} -> {pos_s(*real_end)}"
+
+                    self.latest_move_data = {
+                        "move_notation": notation,
+                        "timestamp": time.time(),
+                        "coords": [real_start, real_end]
+                    }
+                    print(f"AI Move: {notation}")
+
+                    self.game_state = "WAITING_FOR_HUMAN"
+                    self.board_stable_start = time.time()
+                else:
+                    self.stats['status'] = "NO MOVES / WIN"
+                    self.auto_active = False
+            except Exception as e:
+                print(f"AI Error: {e}")
+                self.auto_active = False
+
+
     def ask_ai_for_move(self, player_color=1):
         if not self.ai: return {"error": "AI not loaded"}
-
         with self.lock:
             current_data = self.last_data
 
@@ -316,31 +387,34 @@ class CameraSystem:
                 start, end = best_move[0], best_move[-1]
                 real_start, real_end = self.mapper.invert_move_coords(start, end)
 
-                def pos_str(r, c):
-                    return f"{'ABCDEFGH'[c]}{8 - r}"
+                def pos_str(r, c): return f"{'ABCDEFGH'[c]}{8 - r}"
 
                 notation = f"{pos_str(*real_start)} -> {pos_str(*real_end)}"
 
                 return {
                     "status": "success",
                     "move_coords": [real_start, real_end],
-                    "move_coords_ai": best_move,
                     "move_notation": notation,
                     "player": "White" if player_color == 1 else "Black",
                     "calc_time": calc_time
                 }
-            else:
-                return {"status": "no_move_found", "message": "No moves"}
+            return {"status": "no_move_found", "message": "No moves"}
         except Exception as e:
             return {"status": "error", "message": str(e)}
 
     def _update_stats(self, data):
         white = sum(1 for c in data if c['color'] == 'white')
         black = sum(1 for c in data if c['color'] == 'black')
-        self.stats = {
+
+        status_txt = "MANUAL"
+        if self.auto_active:
+            status_txt = f"{self.stats.get('status', 'AUTO')}"
+
+        self.stats.update({
             'white_count': white, 'black_count': black, 'total': len(data),
-            'fps': round(1.0 / (time.time() - self.last_process_time + 0.001), 1)
-        }
+            'fps': round(1.0 / (time.time() - self.last_process_time + 0.001), 1),
+            'status': status_txt
+        })
         self.last_process_time = time.time()
 
     def _loop(self):
@@ -372,7 +446,6 @@ class CameraSystem:
             with self.lock:
                 self.raw_frame = frame.copy()
                 roi = self.roi_points.copy()
-                if self.force_reprocess: self.force_reprocess = False
 
             if len(roi) == 4:
                 p_frame, p_data = self.vision.process(frame, roi)
@@ -380,6 +453,9 @@ class CameraSystem:
                     self.processed_frame = p_frame
                     self.last_data = p_data
                     self._update_stats(p_data)
+
+                    if self.auto_active:
+                        self._process_auto_logic(p_data)
             else:
                 blank = np.zeros((600, 600, 3), np.uint8)
                 cv2.putText(blank, "WAITING FOR ROI", (180, 300), 0, 1, (100, 100, 100), 2)
@@ -398,130 +474,326 @@ class CameraSystem:
 system = CameraSystem()
 system.start()
 
-
-def get_image_files():
-    if not os.path.exists(TEST_PHOTO_DIR): return []
-    return sorted([f for f in os.listdir(TEST_PHOTO_DIR) if f.lower().endswith(('.png', '.jpg'))])
-
-
 HTML_PAGE = """
 <!DOCTYPE html>
-<html>
+<html lang="ru">
 <head>
-    <title>Robot-Shashist v6.0 AI</title>
+    <title>Checkers Vision System</title>
+    <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        html, body { 
-            height: 100vh; overflow: hidden; 
-            font-family: 'Segoe UI', sans-serif; background: #1a1a1a; color: #e0e0e0;
+        :root {
+            /* Строгая палитра (VS Code style) */
+            --bg-root: #1e1e1e;
+            --bg-sidebar: #252526;
+            --bg-panel: #1e1e1e;
+            --bg-input: #3c3c3c;
+            --bg-header: #333333;
+
+            --border: #3e3e42;
+            --accent: #007acc; /* Строгий синий */
+            --accent-hover: #0062a3;
+            --success: #388a34; /* Строгий зеленый */
+            --warning: #d4bd09; /* Строгий желтый */
+            --danger: #ce9178;
+
+            --text-main: #cccccc;
+            --text-muted: #858585;
+
+            --font-ui: 'Segoe UI', sans-serif;
+            --font-mono: 'Consolas', 'Courier New', monospace;
         }
-        #app-container { display: flex; flex-direction: column; height: 100vh; padding: 10px; gap: 10px; }
-        .controls-bar { 
-            background: #2d2d2d; padding: 10px 12px; border-radius: 6px; border: 1px solid #555;
-            display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 10px; flex-shrink: 0;
+
+        * { box-sizing: border-box; outline: none; }
+
+        body {
+            margin: 0; padding: 0;
+            font-family: var(--font-ui);
+            background-color: var(--bg-root);
+            color: var(--text-main);
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
         }
-        .stats-bar {
-            background: #2d2d2d; padding: 10px 15px; border-radius: 6px; border: 1px solid #555;
-            display: flex; justify-content: space-around; align-items: center; gap: 15px; flex-shrink: 0;
+
+        header {
+            background-color: var(--bg-header);
+            border-bottom: 1px solid var(--border);
+            padding: 0 15px;
+            height: 45px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-shrink: 0;
         }
-        .stat-item { display: flex; flex-direction: column; align-items: center; }
-        .stat-label { font-size: 10px; color: #b0b0b0; text-transform: uppercase; font-weight: 500; }
-        .stat-value { font-size: 20px; font-weight: bold; color: #00ff00; text-shadow: 0 0 10px rgba(0,255,0,0.3); }
-        .stat-value.white { color: #4fc3f7; }
-        .stat-value.black { color: #ef5350; }
-        .panels-container { display: flex; gap: 10px; flex: 1; min-height: 0; }
-        .panel { 
-            background: #2d2d2d; padding: 10px; border-radius: 6px; border: 1px solid #555;
-            flex: 1; display: flex; flex-direction: column; min-width: 0; overflow: hidden;
+
+        h1 { font-size: 14px; font-weight: 600; margin: 0; color: #fff; letter-spacing: 0.5px; text-transform: uppercase; }
+
+        .stats-row { display: flex; gap: 20px; font-size: 12px; font-family: var(--font-mono); }
+        .stat-item { display: flex; gap: 8px; align-items: center; }
+        .stat-label { color: var(--text-muted); }
+        .stat-val { color: #fff; font-weight: bold; }
+        .stat-val.w { color: #9cdcfe; }
+        .stat-val.b { color: #ce9178; }
+        .stat-val.status { color: var(--warning); text-transform: uppercase; }
+
+        .workspace {
+            display: flex;
+            flex: 1;
+            overflow: hidden;
         }
-        .panel h3 { margin: 0 0 8px 0; color: #e0e0e0; border-bottom: 2px solid #4a4a4a; padding-bottom: 8px; font-size: 15px; font-weight: 600; }
-        .media-wrapper {
-            position: relative; flex: 1; display: flex; align-items: center; justify-content: center;
-            min-height: 0; overflow: hidden; background: #1a1a1a; border-radius: 4px;
+
+        .sidebar {
+            width: 260px;
+            background: var(--bg-sidebar);
+            border-right: 1px solid var(--border);
+            display: flex;
+            flex-direction: column;
+            padding: 10px;
+            gap: 15px;
+            flex-shrink: 0;
+            font-size: 13px;
         }
-        canvas, #imgProc { max-width: 100%; max-height: 100%; object-fit: contain; border: 2px solid #666; border-radius: 4px; background: #000; }
-        .panel-footer { flex-shrink: 0; padding-top: 8px; }
-        pre { 
-            text-align: left; font-size: 11px; height: 90px; overflow: auto; 
-            background: #1a1a1a; padding: 8px; border-radius: 4px; color: #00ff00; border: 1px solid #555; 
-            font-family: 'Consolas', monospace;
+
+        .control-group { display: flex; flex-direction: column; gap: 6px; }
+        .control-group label { color: var(--text-muted); font-weight: 500; font-size: 11px; text-transform: uppercase; }
+
+        select, input {
+            background: var(--bg-input);
+            border: 1px solid var(--border);
+            color: var(--text-main);
+            padding: 6px;
+            font-family: var(--font-ui);
+            font-size: 12px;
+            width: 100%;
         }
-        button.ctrl-btn {
-            padding: 6px 10px; background: #3a3a3a; color: #e0e0e0; border: 1px solid #666; border-radius: 4px;
-            cursor: pointer; font-size: 13px; font-weight: 600; transition: 0.2s;
+        select:focus, input:focus { border-color: var(--accent); }
+
+        button {
+            border: 1px solid transparent;
+            padding: 8px;
+            font-size: 12px;
+            cursor: pointer;
+            background: var(--bg-input);
+            color: var(--text-main);
+            transition: background 0.1s;
+            text-align: center;
         }
-        button.ctrl-btn:hover { background: #007bff; border-color: #007bff; }
-        button.ctrl-btn.success { background: #28a745; border-color: #28a745; }
-        button.ctrl-btn.warning { background: #ffc107; color: #000; border-color: #ffc107; }
-        button.ctrl-btn.ai { background: #e83e8c; border-color: #e83e8c; box-shadow: 0 0 10px rgba(232, 62, 140, 0.4); }
-        button.ctrl-btn.ai:hover { background: #d63384; box-shadow: 0 0 15px rgba(232, 62, 140, 0.6); }
-        input, select { padding: 6px; background: #3a3a3a; color: white; border: 1px solid #666; border-radius: 4px; }
-        input[type=number] { width: 50px; text-align: center; }
-        .separator { width: 1px; height: 20px; background: #666; margin: 0 6px; }
+        button:hover { background: #4a4a4a; }
+
+        button.action-primary { background: var(--accent); color: white; }
+        button.action-primary:hover { background: var(--accent-hover); }
+
+        button.action-ai { background: #6a1b9a; color: white; margin-top: 5px; }
+        button.action-ai:hover { background: #4a148c; }
+
+        button.action-auto { background: #388a34; color: white; font-weight: bold; margin-top: 5px; }
+        button.action-auto:hover { background: #2b6a28; }
+        button.action-auto.active { background: #d4bd09; color: black; animation: pulse 2s infinite; }
+
+        @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.8; } 100% { opacity: 1; } }
+
+        .divider { height: 1px; background: var(--border); margin: 5px 0; }
+
+        .main-view {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            background: #1e1e1e;
+        }
+
+        .screens-container {
+            flex: 1;
+            display: flex;
+            padding: 10px;
+            gap: 10px;
+            min-height: 0;
+        }
+
+        .screen-wrapper {
+            flex: 1;
+            border: 1px solid var(--border);
+            background: #000;
+            position: relative;
+            display: flex;
+            flex-direction: column;
+        }
+
+        .screen-label {
+            position: absolute;
+            top: 0; left: 0;
+            background: rgba(0,0,0,0.6);
+            color: var(--text-muted);
+            font-size: 11px;
+            padding: 4px 8px;
+            border-bottom-right-radius: 4px;
+            z-index: 5;
+            pointer-events: none;
+        }
+
+        .canvas-box {
+            flex: 1;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            overflow: hidden;
+            width: 100%;
+            height: 100%;
+        }
+
+        canvas, img { max-width: 100%; max-height: 100%; object-fit: contain; }
+
+        .btn-reset-roi {
+            position: absolute;
+            top: 5px; right: 5px;
+            background: rgba(0,0,0,0.7);
+            border: 1px solid var(--border);
+            color: #fff;
+            padding: 2px 8px;
+            font-size: 10px;
+            z-index: 10;
+        }
+
+        .debug-console {
+            height: 180px;
+            background: var(--bg-sidebar);
+            border-top: 1px solid var(--border);
+            display: flex;
+            flex-direction: column;
+            flex-shrink: 0;
+        }
+
+        .console-header {
+            padding: 4px 10px;
+            background: #2d2d2d;
+            border-bottom: 1px solid var(--border);
+            font-size: 11px;
+            color: var(--text-muted);
+            text-transform: uppercase;
+            font-weight: 600;
+        }
+
+        .console-content {
+            flex: 1;
+            overflow-y: auto;
+            padding: 10px;
+            font-family: var(--font-mono);
+            font-size: 12px;
+            color: #d4d4d4;
+            white-space: pre-wrap;
+        }
+
+        /* Auto Move Alert */
+        .auto-move-box {
+            background: #2d2d2d; 
+            border: 1px solid #d4bd09; 
+            color: #d4bd09; 
+            padding: 5px; 
+            text-align: center; 
+            font-weight: bold; 
+            margin-top: 5px; 
+            border-radius: 3px;
+            display: none;
+        }
+
+        ::-webkit-scrollbar { width: 10px; height: 10px; }
+        ::-webkit-scrollbar-track { background: var(--bg-root); }
+        ::-webkit-scrollbar-thumb { background: #424242; border: 2px solid var(--bg-root); }
+        ::-webkit-scrollbar-thumb:hover { background: #4f4f4f; }
+
     </style>
 </head>
 <body>
-    <div id="app-container">
-        <div class="controls-bar">
-            <label>Режим:</label>
-            <select id="mode" onchange="toggleModeUI(); updateConfig()">
-                <option value="static">Фото</option>
-                <option value="stream">Камера</option>
-            </select>
-            <span id="file_input_block">
-                <select id="file_select" onchange="updateConfig()"></select>
-            </span>
-            <span class="separator"></span>
 
-            <label>Поворот:</label>
-            <select id="rotation" onchange="setRotation()">
-                <option value="0">Белые внизу (0°)</option>
-                <option value="2">Черные внизу (180°)</option>
-            </select>
-            <span class="separator"></span>
+    <header>
+        <h1>Robot Vision <span style="color:var(--text-muted); font-weight:400; font-size:11px; margin-left:5px;">System v7.0</span></h1>
 
-            <input type="number" id="cam_id" value="0">
-            <input type="number" id="fps" value="10">
-            <button class="ctrl-btn" onclick="updateConfig()">OK</button>
-            <span class="separator"></span>
-            <button class="ctrl-btn warning" onclick="forceReprocess()">Повтор</button>
-            <button class="ctrl-btn success" onclick="saveSnapshot()">Снимок</button>
-
-            <span class="separator"></span>
-            <select id="ai_player_color">
-                <option value="1">Белые</option>
-                <option value="-1">Черные</option>
-            </select>
-            <button class="ctrl-btn ai" onclick="askAI()">Спросить ИИ</button>
+        <div class="stats-row">
+            <div class="stat-item"><span class="stat-label">MODE:</span><span class="stat-val status" id="stat_status">IDLE</span></div>
+            <div class="stat-item"><span class="stat-label">W:</span><span class="stat-val w" id="stat_white">0</span></div>
+            <div class="stat-item"><span class="stat-label">B:</span><span class="stat-val b" id="stat_black">0</span></div>
+            <div class="stat-item"><span class="stat-label">FPS:</span><span class="stat-val" id="stat_fps" style="color:var(--success)">0</span></div>
         </div>
+    </header>
 
-        <div class="stats-bar">
-            <div class="stat-item"><div class="stat-label">Всего</div><div class="stat-value" id="stat_total">0</div></div>
-            <div class="stat-item"><div class="stat-label">Белые</div><div class="stat-value white" id="stat_white">0</div></div>
-            <div class="stat-item"><div class="stat-label">Черные</div><div class="stat-value black" id="stat_black">0</div></div>
-            <div class="stat-item"><div class="stat-label">FPS</div><div class="stat-value" id="stat_fps">0</div></div>
-        </div>
-
-        <div class="panels-container">
-            <div class="panel">
-                <h3>Входной поток (Кликни 4 угла)</h3>
-                <div class="media-wrapper">
-                    <canvas id="canvasRaw"></canvas>
+    <div class="workspace">
+        <div class="sidebar">
+            <div class="control-group">
+                <label>Входной сигнал</label>
+                <select id="mode" onchange="toggleModeUI(); updateConfig()">
+                    <option value="stream">Камера</option>
+                    <option value="static">Изображение</option>
+                </select>
+                <div id="file_input_block" style="display:none;">
+                    <select id="file_select" onchange="updateConfig()"></select>
                 </div>
-                <div class="panel-footer">
-                    <button class="ctrl-btn" onclick="resetROI()">Сброс ROI</button>
+                <input type="number" id="cam_id" value="0" placeholder="ID Устройства" onchange="updateConfig()">
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="control-group">
+                <label>Ориентация доски</label>
+                <select id="rotation" onchange="setRotation()">
+                    <option value="0">0° (Белые внизу)</option>
+                    <option value="2">180° (Черные внизу)</option>
+                </select>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="control-group" style="background: #2a2a2a; padding: 5px; border: 1px dashed #444;">
+                <label style="color: #d4bd09;">АВТОМАТИЧЕСКАЯ ИГРА</label>
+                <select id="auto_color">
+                    <option value="1">Робот: БЕЛЫЕ (Ходит первым)</option>
+                    <option value="-1">Робот: ЧЕРНЫЕ (Ждет)</option>
+                </select>
+                <button id="btn_auto" class="action-auto" onclick="toggleAuto()">СТАРТ АВТО</button>
+                <div id="last_auto_move" class="auto-move-box"></div>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="control-group">
+                <label>Операции</label>
+                <button onclick="saveSnapshot()">Сохранить снимок</button>
+                <button class="action-primary" onclick="updateConfig()">Применить настройки</button>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="control-group">
+                <label>Ручной помощник</label>
+                <select id="ai_player_color">
+                    <option value="1">Сторона: Белые</option>
+                    <option value="-1">Сторона: Черные</option>
+                </select>
+                <button class="action-ai" onclick="askAI()">Рассчитать (Тест)</button>
+            </div>
+        </div>
+
+        <div class="main-view">
+            <div class="screens-container">
+                <div class="screen-wrapper">
+                    <div class="screen-label">RAW INPUT (Click 4 corners)</div>
+                    <button class="btn-reset-roi" onclick="resetROI()">Сброс ROI</button>
+                    <div class="canvas-box">
+                        <canvas id="canvasRaw"></canvas>
+                    </div>
+                </div>
+
+                <div class="screen-wrapper">
+                    <div class="screen-label">PROCESSED / CV</div>
+                    <div class="canvas-box">
+                        <img id="imgProc" alt="No Signal" />
+                    </div>
                 </div>
             </div>
 
-            <div class="panel">
-                <h3>Результат</h3>
-                <div class="media-wrapper">
-                    <img id="imgProc" />
-                </div>
-                <div class="panel-footer">
-                    <pre id="jsonBox">Ожидание...</pre>
-                </div>
+            <div class="debug-console">
+                <div class="console-header">SYSTEM LOG & DATA</div>
+                <div class="console-content" id="jsonBox">System initialized. Waiting for data...</div>
             </div>
         </div>
     </div>
@@ -532,18 +804,47 @@ HTML_PAGE = """
         const imgProc = document.getElementById('imgProc');
         let roiPoints = [];
 
+        let isAutoRunning = false;
+        let lastAutoMoveTime = 0;
+
         fetch('/get_files').then(r=>r.json()).then(files => {
             const s = document.getElementById('file_select');
             s.innerHTML = "";
-            files.forEach(f => { let o = document.createElement('option'); o.value=f; o.innerText=f; s.appendChild(o); });
+            files.forEach(f => { 
+                let o = document.createElement('option'); 
+                o.value=f; 
+                o.innerText=f; 
+                s.appendChild(o); 
+            });
             toggleModeUI();
             updateConfig();
         });
 
+        function toggleAuto() {
+            isAutoRunning = !isAutoRunning;
+            const btn = document.getElementById('btn_auto');
+            const color = document.getElementById('auto_color').value;
+
+            if(isAutoRunning) {
+                btn.innerText = "СТОП АВТО";
+                btn.classList.add('active');
+            } else {
+                btn.innerText = "СТАРТ АВТО";
+                btn.classList.remove('active');
+            }
+
+            fetch('/set_auto', {
+                method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({ active: isAutoRunning, color: color })
+            });
+        }
+
         function askAI() {
             const color = parseInt(document.getElementById('ai_player_color').value);
-            const btn = document.querySelector('button.ai');
-            btn.innerText = "Думаю...";
+            const btn = document.querySelector('button.action-ai');
+            const originalText = btn.innerText;
+
+            btn.innerText = "Вычисление...";
             btn.disabled = true;
 
             fetch('/ask_ai', {
@@ -552,13 +853,18 @@ HTML_PAGE = """
             })
             .then(r => r.json())
             .then(data => {
-                btn.innerText = "Спросить ИИ";
+                btn.innerText = originalText;
                 btn.disabled = false;
                 if(data.status === 'success') {
-                    alert(`ЛУЧШИЙ ХОД (${data.calc_time}с):\n${data.move_notation}`);
+                    alert(`РЕКОМЕНДАЦИЯ (${data.calc_time}с):\n${data.move_notation}`);
                 } else {
-                    alert(`Ошибка: ${data.message}`);
+                    alert(`ОШИБКА: ${data.message}`);
                 }
+            })
+            .catch(e => {
+                btn.innerText = originalText;
+                btn.disabled = false;
+                alert("Ошибка сети");
             });
         }
 
@@ -568,8 +874,8 @@ HTML_PAGE = """
                 body: JSON.stringify({
                     mode: document.getElementById('mode').value,
                     filename: document.getElementById('file_select').value,
-                    cam_id: parseInt(document.getElementById('cam_id').value),
-                    fps: parseInt(document.getElementById('fps').value)
+                    cam_id: parseInt(document.getElementById('cam_id').value) || 0,
+                    fps: 10
                 })
             });
         }
@@ -582,24 +888,42 @@ HTML_PAGE = """
             });
         }
 
-        function forceReprocess() { fetch('/force_reprocess', { method: 'POST' }); }
-        function saveSnapshot() { fetch('/save_snapshot', { method: 'POST' }); }
+        function saveSnapshot() { 
+            fetch('/save_snapshot', { method: 'POST' })
+                .then(r => r.json())
+                .then(d => {
+                    const box = document.getElementById('jsonBox');
+                    box.innerText = `[INFO] Snapshot saved.\n` + box.innerText;
+                });
+        }
 
         function toggleModeUI() {
             const isStream = document.getElementById('mode').value === 'stream';
-            document.getElementById('file_input_block').style.display = isStream ? 'none' : 'inline';
+            document.getElementById('file_input_block').style.display = isStream ? 'none' : 'block';
         }
 
         setInterval(() => {
             imgProc.src = '/stream_processed?t=' + Date.now();
-            fetch('/get_data').then(r=>r.json()).then(d => {
-                document.getElementById('jsonBox').innerText = JSON.stringify(d, null, 2);
-            });
+
+            // Stats
             fetch('/get_stats').then(r=>r.json()).then(stats => {
-                document.getElementById('stat_total').innerText = stats.total;
+                document.getElementById('stat_status').innerText = stats.status || "IDLE";
                 document.getElementById('stat_white').innerText = stats.white_count;
                 document.getElementById('stat_black').innerText = stats.black_count;
                 document.getElementById('stat_fps').innerText = stats.fps;
+            });
+
+            fetch('/get_ai_move').then(r=>r.json()).then(d => {
+                if(d && d.timestamp > lastAutoMoveTime) {
+                    lastAutoMoveTime = d.timestamp;
+                    const box = document.getElementById('last_auto_move');
+                    box.style.display = 'block';
+                    box.innerText = "ХОД: " + d.move_notation;
+
+                    const consoleBox = document.getElementById('jsonBox');
+                    const time = new Date().toLocaleTimeString();
+                    consoleBox.innerText = `[${time}] AI MOVE: ${d.move_notation}\n` + consoleBox.innerText;
+                }
             });
 
             const tempImg = new Image();
@@ -614,16 +938,20 @@ HTML_PAGE = """
             }
         }, 150);
 
+        // ROI Drawing
         function drawROI() {
             if(roiPoints.length > 0) {
-                ctx.strokeStyle = '#00ff00'; ctx.lineWidth = 3;
+                ctx.strokeStyle = '#007acc';
+                ctx.lineWidth = 2;
                 ctx.beginPath();
                 ctx.moveTo(roiPoints[0].x, roiPoints[0].y);
                 for(let i=1; i<roiPoints.length; i++) ctx.lineTo(roiPoints[i].x, roiPoints[i].y);
                 if(roiPoints.length === 4) ctx.closePath();
                 ctx.stroke();
+
                 roiPoints.forEach((p, i) => {
-                    ctx.fillStyle = 'red'; ctx.beginPath(); ctx.arc(p.x, p.y, 6, 0, Math.PI*2); ctx.fill();
+                    ctx.fillStyle = '#ff3333'; 
+                    ctx.beginPath(); ctx.arc(p.x, p.y, 4, 0, Math.PI*2); ctx.fill();
                 });
             }
         }
@@ -635,10 +963,18 @@ HTML_PAGE = """
             const scaleY = canvas.height / rect.height;
             roiPoints.push({x: (e.clientX - rect.left) * scaleX, y: (e.clientY - rect.top) * scaleY});
             if(roiPoints.length === 4) {
-                 fetch('/set_roi', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({points: roiPoints.map(p=>[p.x,p.y])}) });
+                 fetch('/set_roi', { 
+                     method: 'POST', 
+                     headers: {'Content-Type': 'application/json'}, 
+                     body: JSON.stringify({points: roiPoints.map(p=>[p.x,p.y])}) 
+                 });
             }
         });
-        function resetROI() { roiPoints = []; fetch('/set_roi', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({points: []}) }); }
+
+        function resetROI() { 
+            roiPoints = []; 
+            fetch('/set_roi', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({points: []}) }); 
+        }
     </script>
 </body>
 </html>
@@ -677,6 +1013,12 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
                 self.end_headers()
                 stats = system.get_stats()
                 self.wfile.write(json.dumps(stats).encode('utf-8'))
+            elif self.path == '/get_ai_move':
+                self.send_response(200)
+                self.send_header('Content-type', 'application/json')
+                self.end_headers()
+                data = system.get_latest_move()
+                self.wfile.write(json.dumps(data).encode('utf-8'))
             elif self.path == '/get_vision_settings':
                 self.send_response(200)
                 self.send_header('Content-type', 'application/json')
@@ -714,8 +1056,8 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
                 system.set_roi(data['points'])
             elif self.path == '/set_rotation':
                 system.update_rotation(int(data.get('k', 0)))
-            elif self.path == '/force_reprocess':
-                system.trigger_reprocess()
+            elif self.path == '/set_auto':
+                system.set_auto_mode(data['active'], data['color'])
             elif self.path == '/ask_ai':
                 player = int(data.get('player', 1))
                 result = system.ask_ai_for_move(player)
@@ -738,8 +1080,6 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(json.dumps({'filename': filename}).encode('utf-8'))
                 return
-
-            # Legacy support
             elif self.path == '/update_vision_settings':
                 system.update_vision_settings(data)
 
@@ -756,6 +1096,6 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer): p
 print(f"server http://localhost:8000 (PID: {os.getpid()})")
 try:
     socketserver.ThreadingTCPServer.allow_reuse_address = True
-    ThreadedHTTPServer(("", 8000), RequestHandler).serve_forever()  # type: ignore
+    ThreadedHTTPServer(("", 8000), RequestHandler).serve_forever()
 except KeyboardInterrupt:
     system.stop()
