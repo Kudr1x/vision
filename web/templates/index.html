@@ -1,0 +1,483 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <title>Checkers Vision System</title>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <style>
+        :root {
+            /* Строгая палитра (VS Code style) */
+            --bg-root: #1e1e1e;
+            --bg-sidebar: #252526;
+            --bg-panel: #1e1e1e;
+            --bg-input: #3c3c3c;
+            --bg-header: #333333;
+
+            --border: #3e3e42;
+            --accent: #007acc; /* Строгий синий */
+            --accent-hover: #0062a3;
+            --success: #388a34; /* Строгий зеленый */
+            --warning: #d4bd09; /* Строгий желтый */
+            --danger: #ce9178;
+
+            --text-main: #cccccc;
+            --text-muted: #858585;
+
+            --font-ui: 'Segoe UI', sans-serif;
+            --font-mono: 'Consolas', 'Courier New', monospace;
+        }
+
+        * { box-sizing: border-box; outline: none; }
+
+        body {
+            margin: 0; padding: 0;
+            font-family: var(--font-ui);
+            background-color: var(--bg-root);
+            color: var(--text-main);
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+
+        header {
+            background-color: var(--bg-header);
+            border-bottom: 1px solid var(--border);
+            padding: 0 15px;
+            height: 45px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-shrink: 0;
+        }
+
+        h1 { font-size: 14px; font-weight: 600; margin: 0; color: #fff; letter-spacing: 0.5px; text-transform: uppercase; }
+
+        .stats-row { display: flex; gap: 20px; font-size: 12px; font-family: var(--font-mono); }
+        .stat-item { display: flex; gap: 8px; align-items: center; }
+        .stat-label { color: var(--text-muted); }
+        .stat-val { color: #fff; font-weight: bold; }
+        .stat-val.w { color: #9cdcfe; }
+        .stat-val.b { color: #ce9178; }
+        .stat-val.status { color: var(--warning); text-transform: uppercase; }
+
+        .workspace {
+            display: flex;
+            flex: 1;
+            overflow: hidden;
+        }
+
+        .sidebar {
+            width: 260px;
+            background: var(--bg-sidebar);
+            border-right: 1px solid var(--border);
+            display: flex;
+            flex-direction: column;
+            padding: 10px;
+            gap: 15px;
+            flex-shrink: 0;
+            font-size: 13px;
+        }
+
+        .control-group { display: flex; flex-direction: column; gap: 6px; }
+        .control-group label { color: var(--text-muted); font-weight: 500; font-size: 11px; text-transform: uppercase; }
+
+        select, input {
+            background: var(--bg-input);
+            border: 1px solid var(--border);
+            color: var(--text-main);
+            padding: 6px;
+            font-family: var(--font-ui);
+            font-size: 12px;
+            width: 100%;
+        }
+        select:focus, input:focus { border-color: var(--accent); }
+
+        button {
+            border: 1px solid transparent;
+            padding: 8px;
+            font-size: 12px;
+            cursor: pointer;
+            background: var(--bg-input);
+            color: var(--text-main);
+            transition: background 0.1s;
+            text-align: center;
+        }
+        button:hover { background: #4a4a4a; }
+
+        button.action-primary { background: var(--accent); color: white; }
+        button.action-primary:hover { background: var(--accent-hover); }
+
+        button.action-ai { background: #6a1b9a; color: white; margin-top: 5px; }
+        button.action-ai:hover { background: #4a148c; }
+
+        button.action-auto { background: #388a34; color: white; font-weight: bold; margin-top: 5px; }
+        button.action-auto:hover { background: #2b6a28; }
+        button.action-auto.active { background: #d4bd09; color: black; animation: pulse 2s infinite; }
+
+        @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.8; } 100% { opacity: 1; } }
+
+        .divider { height: 1px; background: var(--border); margin: 5px 0; }
+
+        .main-view {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            background: #1e1e1e;
+        }
+
+        .screens-container {
+            flex: 1;
+            display: flex;
+            padding: 10px;
+            gap: 10px;
+            min-height: 0;
+        }
+
+        .screen-wrapper {
+            flex: 1;
+            border: 1px solid var(--border);
+            background: #000;
+            position: relative;
+            display: flex;
+            flex-direction: column;
+        }
+
+        .screen-label {
+            position: absolute;
+            top: 0; left: 0;
+            background: rgba(0,0,0,0.6);
+            color: var(--text-muted);
+            font-size: 11px;
+            padding: 4px 8px;
+            border-bottom-right-radius: 4px;
+            z-index: 5;
+            pointer-events: none;
+        }
+
+        .canvas-box {
+            flex: 1;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            overflow: hidden;
+            width: 100%;
+            height: 100%;
+        }
+
+        canvas, img { max-width: 100%; max-height: 100%; object-fit: contain; }
+
+        .btn-reset-roi {
+            position: absolute;
+            top: 5px; right: 5px;
+            background: rgba(0,0,0,0.7);
+            border: 1px solid var(--border);
+            color: #fff;
+            padding: 2px 8px;
+            font-size: 10px;
+            z-index: 10;
+        }
+
+        .debug-console {
+            height: 180px;
+            background: var(--bg-sidebar);
+            border-top: 1px solid var(--border);
+            display: flex;
+            flex-direction: column;
+            flex-shrink: 0;
+        }
+
+        .console-header {
+            padding: 4px 10px;
+            background: #2d2d2d;
+            border-bottom: 1px solid var(--border);
+            font-size: 11px;
+            color: var(--text-muted);
+            text-transform: uppercase;
+            font-weight: 600;
+        }
+
+        .console-content {
+            flex: 1;
+            overflow-y: auto;
+            padding: 10px;
+            font-family: var(--font-mono);
+            font-size: 12px;
+            color: #d4d4d4;
+            white-space: pre-wrap;
+        }
+
+        .auto-move-box {
+            background: #2d2d2d;
+            border: 1px solid #d4bd09;
+            color: #d4bd09;
+            padding: 5px;
+            text-align: center;
+            font-weight: bold;
+            margin-top: 5px;
+            border-radius: 3px;
+            display: none;
+        }
+
+        ::-webkit-scrollbar { width: 10px; height: 10px; }
+        ::-webkit-scrollbar-track { background: var(--bg-root); }
+        ::-webkit-scrollbar-thumb { background: #424242; border: 2px solid var(--bg-root); }
+        ::-webkit-scrollbar-thumb:hover { background: #4f4f4f; }
+    </style>
+</head>
+<body>
+
+    <header>
+        <h1>Robot Vision <span style="color:var(--text-muted); font-weight:400; font-size:11px; margin-left:5px;">System v7.0</span></h1>
+
+        <div class="stats-row">
+            <div class="stat-item"><span class="stat-label">MODE:</span><span class="stat-val status" id="stat_status">IDLE</span></div>
+            <div class="stat-item"><span class="stat-label">W:</span><span class="stat-val w" id="stat_white">0</span></div>
+            <div class="stat-item"><span class="stat-label">B:</span><span class="stat-val b" id="stat_black">0</span></div>
+            <div class="stat-item"><span class="stat-label">FPS:</span><span class="stat-val" id="stat_fps" style="color:var(--success)">0</span></div>
+        </div>
+    </header>
+
+    <div class="workspace">
+        <div class="sidebar">
+            <div class="control-group">
+                <label>Входной сигнал</label>
+                <select id="mode" onchange="toggleModeUI(); updateConfig()">
+                    <option value="stream">Камера</option>
+                    <option value="static">Изображение</option>
+                </select>
+                <div id="file_input_block" style="display:none;">
+                    <select id="file_select" onchange="updateConfig()"></select>
+                </div>
+                <input type="number" id="cam_id" value="0" placeholder="ID Устройства" onchange="updateConfig()">
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="control-group">
+                <label>Ориентация доски</label>
+                <select id="rotation" onchange="setRotation()">
+                    <option value="0">0° (Белые внизу)</option>
+                    <option value="2">180° (Черные внизу)</option>
+                </select>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="control-group" style="background: #2a2a2a; padding: 5px; border: 1px dashed #444;">
+                <label style="color: #d4bd09;">АВТОМАТИЧЕСКАЯ ИГРА</label>
+                <select id="auto_color">
+                    <option value="1">Робот: БЕЛЫЕ (Ходит первым)</option>
+                    <option value="-1">Робот: ЧЕРНЫЕ (Ждет)</option>
+                </select>
+                <button id="btn_auto" class="action-auto" onclick="toggleAuto()">СТАРТ АВТО</button>
+                <div id="last_auto_move" class="auto-move-box"></div>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="control-group">
+                <label>Операции</label>
+                <button onclick="saveSnapshot()">Сохранить снимок</button>
+                <button class="action-primary" onclick="updateConfig()">Применить настройки</button>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="control-group">
+                <label>Ручной помощник</label>
+                <select id="ai_player_color">
+                    <option value="1">Сторона: Белые</option>
+                    <option value="-1">Сторона: Черные</option>
+                </select>
+                <button class="action-ai" onclick="askAI()">Рассчитать (Тест)</button>
+            </div>
+        </div>
+
+        <div class="main-view">
+            <div class="screens-container">
+                <div class="screen-wrapper">
+                    <div class="screen-label">RAW INPUT (Click 4 corners)</div>
+                    <button class="btn-reset-roi" onclick="resetROI()">Сброс ROI</button>
+                    <div class="canvas-box">
+                        <canvas id="canvasRaw"></canvas>
+                    </div>
+                </div>
+
+                <div class="screen-wrapper">
+                    <div class="screen-label">PROCESSED / CV</div>
+                    <div class="canvas-box">
+                        <img id="imgProc" alt="No Signal" />
+                    </div>
+                </div>
+            </div>
+
+            <div class="debug-console">
+                <div class="console-header">SYSTEM LOG & DATA</div>
+                <div class="console-content" id="jsonBox">System initialized. Waiting for data...</div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const canvas = document.getElementById('canvasRaw');
+        const ctx = canvas.getContext('2d');
+        const imgProc = document.getElementById('imgProc');
+        let roiPoints = [];
+        let isAutoRunning = false;
+        let lastAutoMoveTime = 0;
+
+        fetch('/get_files').then(r=>r.json()).then(files => {
+            const s = document.getElementById('file_select');
+            s.innerHTML = "";
+            files.forEach(f => {
+                let o = document.createElement('option'); o.value=f; o.innerText=f; s.appendChild(o);
+            });
+            toggleModeUI();
+            updateConfig();
+        });
+
+        function toggleAuto() {
+            isAutoRunning = !isAutoRunning;
+            const btn = document.getElementById('btn_auto');
+            const color = document.getElementById('auto_color').value;
+
+            if(isAutoRunning) {
+                btn.innerText = "СТОП АВТО"; btn.classList.add('active');
+            } else {
+                btn.innerText = "СТАРТ АВТО"; btn.classList.remove('active');
+            }
+
+            fetch('/set_auto', {
+                method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({ active: isAutoRunning, color: color })
+            });
+        }
+
+        function askAI() {
+            const color = parseInt(document.getElementById('ai_player_color').value);
+            const btn = document.querySelector('button.action-ai');
+            const originalText = btn.innerText;
+
+            btn.innerText = "Вычисление...";
+            btn.disabled = true;
+
+            fetch('/ask_ai', {
+                method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({player: color})
+            })
+            .then(r => r.json())
+            .then(data => {
+                btn.innerText = originalText;
+                btn.disabled = false;
+                if(data.status === 'success') {
+                    alert(`РЕКОМЕНДАЦИЯ (${data.calc_time}с):\n${data.move_notation}`);
+                } else {
+                    alert(`ОШИБКА: ${data.message}`);
+                }
+            })
+            .catch(e => {
+                btn.innerText = originalText; btn.disabled = false; alert("Ошибка сети");
+            });
+        }
+
+        function updateConfig() {
+            fetch('/config', {
+                method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({
+                    mode: document.getElementById('mode').value,
+                    filename: document.getElementById('file_select').value,
+                    cam_id: parseInt(document.getElementById('cam_id').value) || 0,
+                    fps: 10
+                })
+            });
+        }
+
+        function setRotation() {
+            const k = parseInt(document.getElementById('rotation').value);
+            fetch('/set_rotation', {
+                method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({k: k})
+            });
+        }
+
+        function saveSnapshot() {
+            fetch('/save_snapshot', { method: 'POST' })
+                .then(r => r.json())
+                .then(d => {
+                    const box = document.getElementById('jsonBox');
+                    box.innerText = `[INFO] Snapshot saved.\n` + box.innerText;
+                });
+        }
+
+        function toggleModeUI() {
+            const isStream = document.getElementById('mode').value === 'stream';
+            document.getElementById('file_input_block').style.display = isStream ? 'none' : 'block';
+        }
+
+        setInterval(() => {
+            imgProc.src = '/stream_processed?t=' + Date.now();
+            fetch('/get_stats').then(r=>r.json()).then(stats => {
+                document.getElementById('stat_status').innerText = stats.status || "IDLE";
+                document.getElementById('stat_white').innerText = stats.white_count;
+                document.getElementById('stat_black').innerText = stats.black_count;
+                document.getElementById('stat_fps').innerText = stats.fps;
+            });
+
+            fetch('/get_ai_move').then(r=>r.json()).then(d => {
+                if(d && d.timestamp > lastAutoMoveTime) {
+                    lastAutoMoveTime = d.timestamp;
+                    const box = document.getElementById('last_auto_move');
+                    box.style.display = 'block';
+                    box.innerText = "ХОД: " + d.move_notation;
+                    const consoleBox = document.getElementById('jsonBox');
+                    const time = new Date().toLocaleTimeString();
+                    consoleBox.innerText = `[${time}] AI MOVE: ${d.move_notation}\n` + consoleBox.innerText;
+                }
+            });
+
+            const tempImg = new Image();
+            tempImg.src = '/stream_raw?t=' + Date.now();
+            tempImg.onload = () => {
+                if(canvas.width !== tempImg.width || canvas.height !== tempImg.height) {
+                    canvas.width = tempImg.width; canvas.height = tempImg.height;
+                }
+                ctx.drawImage(tempImg, 0, 0);
+                drawROI();
+            }
+        }, 150);
+
+        function drawROI() {
+            if(roiPoints.length > 0) {
+                ctx.strokeStyle = '#007acc'; ctx.lineWidth = 2; ctx.beginPath();
+                ctx.moveTo(roiPoints[0].x, roiPoints[0].y);
+                for(let i=1; i<roiPoints.length; i++) ctx.lineTo(roiPoints[i].x, roiPoints[i].y);
+                if(roiPoints.length === 4) ctx.closePath();
+                ctx.stroke();
+                roiPoints.forEach((p, i) => {
+                    ctx.fillStyle = '#ff3333'; ctx.beginPath(); ctx.arc(p.x, p.y, 4, 0, Math.PI*2); ctx.fill();
+                });
+            }
+        }
+
+        canvas.addEventListener('mousedown', (e) => {
+            if(roiPoints.length >= 4) return;
+            const rect = canvas.getBoundingClientRect();
+            const scaleX = canvas.width / rect.width;
+            const scaleY = canvas.height / rect.height;
+            roiPoints.push({x: (e.clientX - rect.left) * scaleX, y: (e.clientY - rect.top) * scaleY});
+            if(roiPoints.length === 4) {
+                 fetch('/set_roi', {
+                     method: 'POST', headers: {'Content-Type': 'application/json'},
+                     body: JSON.stringify({points: roiPoints.map(p=>[p.x,p.y])})
+                 });
+            }
+        });
+
+        function resetROI() {
+            roiPoints = [];
+            fetch('/set_roi', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({points: []}) });
+        }
+    </script>
+</body>
+</html>
