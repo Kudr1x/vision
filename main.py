@@ -165,42 +165,6 @@ class CheckersVision:
             cv2.line(img, (i * 75, 0), (i * 75, 600), (255, 255, 255), 1)
             cv2.line(img, (0, i * 75), (600, i * 75), (255, 255, 255), 1)
 
-    def find_automatic_roi(self, img):
-        try:
-            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            gray = cv2.GaussianBlur(gray, (5, 5), 0)
-            edged = cv2.Canny(gray, 50, 150)
-
-            cnts, _ = cv2.findContours(edged.copy(), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-            cnts = sorted(cnts, key=cv2.contourArea, reverse=True)[:5]
-
-            screenCnt = None
-            for c in cnts:
-                peri = cv2.arcLength(c, True)
-                approx = cv2.approxPolyDP(c, 0.02 * peri, True)
-
-                if len(approx) == 4:
-                    screenCnt = approx.reshape(4, 2)
-                    break
-
-            if screenCnt is not None:
-                return self._order_points(screenCnt)
-            return []
-        except Exception as e:
-            print(f"Auto ROI Error: {e}")
-            return []
-
-    def _order_points(self, pts):
-        rect = np.zeros((4, 2), dtype="float32")
-        s = pts.sum(axis=1)
-        rect[0] = pts[np.argmin(s)]
-        rect[2] = pts[np.argmax(s)]
-
-        diff = np.diff(pts, axis=1)
-        rect[1] = pts[np.argmin(diff)]
-        rect[3] = pts[np.argmax(diff)]
-        return rect
-
 
 # ==========================================
 # ЧАСТЬ 2: ИНТЕГРАЦИЯ
@@ -454,12 +418,13 @@ class CameraSystem:
         self.last_process_time = time.time()
 
     def _loop(self):
-        frame_counter = 0  # Счетчик кадров
+        frame_counter = 0  # Инициализация счетчика кадров
 
         while self.running:
             start_time = time.time()
             frame = None
 
+            # 1. Получение кадра (из файла или камеры)
             if self.use_static_file:
                 full_path = os.path.join(self.test_photo_folder, self.static_filename)
                 if os.path.exists(full_path):
@@ -471,7 +436,7 @@ class CameraSystem:
                 if self.cap is None or not self.cap.isOpened():
                     self.cap = cv2.VideoCapture(self.cam_id, cv2.CAP_ANY)
                     if self.cap.isOpened():
-                        # Для Pi лучше ставить небольшое разрешение
+                        # Настройка камеры (можно менять разрешение тут)
                         self.cap.set(3, 640)
                         self.cap.set(4, 480)
                         self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter.fourcc(*'MJPG'))
@@ -481,22 +446,26 @@ class CameraSystem:
 
                 ret, frame = self.cap.read()
                 if not ret:
-                    # Если кадр не считался, не крашимся, а пробуем снова
+                    # Защита от битых кадров: ждем немного и пробуем снова
                     time.sleep(0.01)
                     continue
 
-            frame_counter += 1  # Увеличиваем счетчик каждый цикл
+            frame_counter += 1  # Увеличиваем счетчик
 
+            # 2. Обновление "сырого" кадра (делаем это всегда, чтобы видео не лагало)
             with self.lock:
                 self.raw_frame = frame.copy()
                 roi = self.roi_points.copy()
 
-
+            # 3. Логика пропуска кадров (ОПТИМИЗАЦИЯ)
+            # В авто-режиме читаем чаще (каждый 2-й), в простое - реже (каждый 4-й)
             skip_rate = 2 if self.auto_active else 4
             should_process = (frame_counter % skip_rate == 0)
 
+            # 4. Обработка зрения (Vision)
             if len(roi) == 4:
                 if should_process:
+                    # Тяжелая операция выполняется редко
                     p_frame, p_data = self.vision.process(frame, roi)
 
                     with self.lock:
@@ -507,35 +476,21 @@ class CameraSystem:
                         if self.auto_active:
                             self._process_auto_logic(p_data)
                 else:
-                    # Пропускаем обработку.
+                    # Если пропускаем кадр, просто ничего не делаем.
+                    # processed_frame останется старым (эффект низкого FPS на обработанном видео),
+                    # но зато процессор отдыхает.
                     pass
             else:
+                # Если ROI не задан, показываем заглушку
                 blank = np.zeros((600, 600, 3), np.uint8)
                 cv2.putText(blank, "WAITING FOR ROI", (180, 300), 0, 1, (100, 100, 100), 2)
                 with self.lock:
                     self.processed_frame = blank
 
-            # Ограничение FPS
+            # 5. Ограничение FPS (Sleep)
             elapsed = time.time() - start_time
             wait = (1.0 / self.target_fps) - elapsed
             if wait > 0: time.sleep(wait)
-
-    def auto_detect_board(self):
-        with self.lock:
-            frame = self.raw_frame.copy()
-
-        new_roi = self.vision.find_automatic_roi(frame)
-
-        if len(new_roi) == 4:
-            # Преобразуем в список словарей для JS [{x:.., y:..}]
-            formatted_roi = [{'x': float(p[0]), 'y': float(p[1])} for p in new_roi]
-            with self.lock:
-                self.roi_points = formatted_roi
-            print("Auto ROI: Board found!")
-            return True
-        else:
-            print("Auto ROI: Board NOT found")
-            return False
 
 
 # ==========================================
@@ -575,7 +530,7 @@ HTML_PAGE = """
             --font-mono: 'Consolas', 'Courier New', monospace;
         }
 
-        * { box-sizing: border-box; outline: none; }    
+        * { box-sizing: border-box; outline: none; }
 
         body {
             margin: 0; padding: 0;
@@ -846,9 +801,8 @@ HTML_PAGE = """
 
         <div class="main-view">
             <div class="screens-container">
-                <div class="screen-wrapper">                    
+                <div class="screen-wrapper">
                     <div class="screen-label">RAW INPUT (Click 4 corners)</div>
-                    <button class="btn-reset-roi" style="right: 80px; background: #007acc;" onclick="autoRoi()">АВТО ПОИСК</button>
                     <button class="btn-reset-roi" onclick="resetROI()">Сброс ROI</button>
                     <div class="canvas-box">
                         <canvas id="canvasRaw"></canvas>
@@ -878,23 +832,6 @@ HTML_PAGE = """
 
         let isAutoRunning = false;
         let lastAutoMoveTime = 0;
-        
-        function autoRoi() {
-            fetch('/auto_detect_roi', { method: 'POST' })
-                .then(r => r.json())
-                .then(d => {
-                    if(d.status) {
-                        console.log(d.message);
-                    } else {
-                        alert(d.message);
-                    }
-                });
-            
-
-            setTimeout(() => {
-                roiPoints = [];
-            }, 500);
-        }
 
         fetch('/get_files').then(r=>r.json()).then(files => {
             const s = document.getElementById('file_select');
@@ -1172,14 +1109,6 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
                 return
             elif self.path == '/update_vision_settings':
                 system.update_vision_settings(data)
-            elif self.path == '/auto_detect_roi':
-                success = system.auto_detect_board()
-                self.send_response(200)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-                msg = "Board found!" if success else "Board not found. Try manually."
-                self.wfile.write(json.dumps({'status': success, 'message': msg}).encode('utf-8'))
-                return
 
             self.send_response(200)
             self.end_headers()
