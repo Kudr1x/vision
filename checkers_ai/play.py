@@ -3,58 +3,91 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import math
+import sys
+import os
 
-BOARD_X = 8
-BOARD_Y = 8
-ACTION_SIZE = BOARD_X * BOARD_Y * BOARD_X * BOARD_Y # 4096
+# Импортируем конфигурацию AI
+_ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT_DIR not in sys.path:
+    sys.path.insert(0, _ROOT_DIR)
 
-MCTS_SIMULATIONS = 150
-CPUCT = 2.1
+from config import AIConfig, GameConfig
 
-# --- СЛУЖЕБНЫЕ ФУНКЦИИ ---
+# === КОНСТАНТЫ ===
+BOARD_X = GameConfig.BOARD_SIZE
+BOARD_Y = GameConfig.BOARD_SIZE
+# Общее количество возможных ходов: любая клетка -> любую другую
+ACTION_SIZE = BOARD_X * BOARD_Y * BOARD_X * BOARD_Y
+
+# MCTS параметры
+MCTS_SIMULATIONS = AIConfig.MCTS_SIMULATIONS
+CPUCT = AIConfig.MCTS_CPUCT
+
+
 def get_nnet_input_tensor(board, player):
+    # Кодируем позицию для нейросети
+    # 4 канала: мои пешки, мои дамки, враг пешки, враг дамки
+    # Это позволяет нейросети лучше понимать структуру доски
     channels = np.zeros((4, BOARD_Y, BOARD_X))
-    channels[0][board == player] = 1        # Свои пешки
-    channels[1][board == player * 2] = 1    # Свои дамки
-    channels[2][board == -player] = 1       # Пешки врага
-    channels[3][board == -player * 2] = 1   # Дамки врага
+    channels[0][board == player] = 1         # Канал 0: свои пешки
+    channels[1][board == player * 2] = 1     # Канал 1: свои дамки
+    channels[2][board == -player] = 1        # Канал 2: пешки противника
+    channels[3][board == -player * 2] = 1    # Канал 3: дамки противника
     return torch.FloatTensor(channels).unsqueeze(0)
 
-# --- НЕЙРОСЕТЬ ---
+
 class ResidualBlock(nn.Module):
+    # Остаточный блок - ключевой компонент глубоких нейросетей
+    # Skip-соединение позволяет обучать очень глубокие сети
+    
     def __init__(self, num_channels):
         super(ResidualBlock, self).__init__()
+        # Две сверточные операции с одинаковым количеством каналов
         self.conv1 = nn.Conv2d(num_channels, num_channels, kernel_size=3, padding=1)
         self.bn1 = nn.BatchNorm2d(num_channels)
         self.conv2 = nn.Conv2d(num_channels, num_channels, kernel_size=3, padding=1)
         self.bn2 = nn.BatchNorm2d(num_channels)
 
     def forward(self, x):
+        # Сохраняем оригинальный ввод для skip-соединения
         residual = x
+        # Первая сверточно-нормализационно-активационная часть
         out = F.relu(self.bn1(self.conv1(x)))
+        # Вторая сверточно-нормализационная часть
         out = self.bn2(self.conv2(out))
+        # Добавляем остаток (skip connection) и активируем
         out += residual
         out = F.relu(out)
         return out
 
+
 class CheckersNet(nn.Module):
+    # Основная нейросеть для игры в шашки
+    # Использует архитектуру ResNet с двумя головами выхода:
+    # 1) Policy head - предсказывает вероятность каждого хода
+    # 2) Value head - оценивает позицию (выигрыш/проигрыш/ничья)
+    
     def __init__(self):
         super(CheckersNet, self).__init__()
-        self.input_channels = 4
-        self.num_channels = 128
-        self.num_res_blocks = 5
+        self.input_channels = 4  # 4-канальный ввод (описано выше)
+        self.num_channels = AIConfig.NUM_CHANNELS
+        self.num_res_blocks = AIConfig.NUM_RES_BLOCKS
 
+        # ВХОДНОЙ СЛОЙ: преобразуем 4 канала в 128
         self.conv_input = nn.Conv2d(self.input_channels, self.num_channels, kernel_size=3, padding=1)
         self.bn_input = nn.BatchNorm2d(self.num_channels)
 
+        # ОСНОВНАЯ ЧАСТЬ: башня из остаточных блоков
         self.res_tower = nn.Sequential(
             *[ResidualBlock(self.num_channels) for _ in range(self.num_res_blocks)]
         )
 
+        # === ГОЛОВКА 1: ПОЛИТИКА (какие ходы хорошие) ===
         self.policy_conv = nn.Conv2d(self.num_channels, 32, kernel_size=1)
         self.policy_bn = nn.BatchNorm2d(32)
         self.policy_fc = nn.Linear(32 * BOARD_X * BOARD_Y, ACTION_SIZE)
 
+        # === ГОЛОВКА 2: ЦЕННОСТЬ (хороша ли позиция) ===
         self.value_conv = nn.Conv2d(self.num_channels, 3, kernel_size=1)
         self.value_bn = nn.BatchNorm2d(3)
         self.value_fc1 = nn.Linear(3 * BOARD_X * BOARD_Y, 64)

@@ -1,50 +1,71 @@
 import numpy as np
+import sys
+import os
 
-# --- НАСТРОЙКИ ---
-EXPERIMENT_NAME = "Exp2"
-LOAD_CHECKPOINT_FILE = None
+# Импортируем конфигурацию AI
+_ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT_DIR not in sys.path:
+    sys.path.insert(0, _ROOT_DIR)
 
-# Параметры игры
-BOARD_X = 8
-BOARD_Y = 8
-ACTION_SIZE = BOARD_X * BOARD_Y * BOARD_X * BOARD_Y # 4096
+from config import AIConfig, GameConfig
 
-# Параметры обучения
-EPOCHS = 6
-BATCH_SIZE = 64
-LEARNING_RATE = 0.001
+# === ГИПЕРПАРАМЕТРЫ СИСТЕМЫ ===
+EXPERIMENT_NAME = AIConfig.EXPERIMENT_NAME
+LOAD_CHECKPOINT_FILE = AIConfig.LOAD_CHECKPOINT_FILE
 
-# Параметры MCTS
-MCTS_SIMULATIONS = 150
-CPUCT = 2.1
+# Параметры шашечной доски
+BOARD_X = GameConfig.BOARD_SIZE
+BOARD_Y = GameConfig.BOARD_SIZE
+# ACTION_SIZE = все комбинации (начальная позиция, конечная позиция)
+ACTION_SIZE = BOARD_X * BOARD_Y * BOARD_X * BOARD_Y
 
-# Параметры self-play
-NUM_ITERATIONS = 600
-NUM_GAMES = 20
+# Параметры нейросети
+EPOCHS = AIConfig.EPOCHS
+BATCH_SIZE = AIConfig.BATCH_SIZE
+LEARNING_RATE = AIConfig.LEARNING_RATE
+
+# MCTS (Monte Carlo Tree Search) параметры
+MCTS_SIMULATIONS = AIConfig.MCTS_SIMULATIONS
+CPUCT = AIConfig.MCTS_CPUCT
+
+# Self-play параметры
+NUM_ITERATIONS = AIConfig.NUM_ITERATIONS
+NUM_GAMES = AIConfig.NUM_GAMES_PER_ITERATION
+
 
 class CheckersGame:
+    # Логика игры в русские шашки: доска, правила, валидация
+    
     def __init__(self):
         self.board = np.zeros((BOARD_X, BOARD_Y))
         self.reset_board()
 
     def reset_board(self):
+        # Начальная позиция: чёрные вверху, белые внизу
+        # Значения: 1=белая пешка, 2=белая дамка, -1=чёрная пешка, -2=чёрная дамка
         self.board = np.zeros((BOARD_X, BOARD_Y))
+        # Чёрные фишки (верхние 3 ряда)
         for r in range(3):
             for c in range(BOARD_X):
-                if (r + c) % 2 != 0:
+                if (r + c) % 2 != 0:  # Только на чёрных клетках
                     self.board[r, c] = -1
+        # Белые фишки (нижние 3 ряда)
         for r in range(BOARD_Y - 3, BOARD_Y):
             for c in range(BOARD_X):
                 if (r + c) % 2 != 0:
                     self.board[r, c] = 1
 
     def get_board_state(self):
+        # Получить текущее состояние доски
         return self.board
 
     def is_valid_pos(self, r, c):
+        # Проверить, в пределах ли доски координаты
         return 0 <= r < BOARD_Y and 0 <= c < BOARD_X
 
     def get_valid_moves(self, player):
+        # Получить все легальные ходы для игрока
+        # Правило: обязательные бьющие ходы имеют приоритет
         capture_moves = self._find_all_capture_moves(player)
         if capture_moves:
             return capture_moves

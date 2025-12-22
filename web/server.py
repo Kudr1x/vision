@@ -3,25 +3,37 @@ import socketserver
 import json
 import os
 import cv2
+import sys
 
-# Путь к папке шаблонов относительно этого файла
+# Импортируем конфигурацию
+_ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT_DIR not in sys.path:
+    sys.path.insert(0, _ROOT_DIR)
+
+from config import CameraConfig
+
+# Пути к веб-ресурсам
 WEB_DIR = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE_PATH = os.path.join(WEB_DIR, 'templates', 'index.html')
 
 
 class RequestHandler(http.server.BaseHTTPRequestHandler):
+    # HTTP обработчик для взаимодействия веб-интерфейса с системой
+    
     def log_message(self, format, *args):
-        # Отключаем мусор в консоли (логов слишком много из-за стрима)
+        # Отключаем вывод логов (слишком много из-за постоянного видео-потока)
         pass
 
     @property
     def system(self):
-        # Доступ к ядру системы через объект сервера
+        # Доступ к основной системе через сервер
         return self.server.system
 
     def do_GET(self):
+        # Обработка GET запросов от веб-интерфейса
         try:
             if self.path == '/':
+                # Главная страница HTML интерфейса
                 self.send_response(200)
                 self.send_header('Content-type', 'text/html; charset=utf-8')
                 self.end_headers()
@@ -32,10 +44,10 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
                     self.wfile.write(b"Error: Template not found")
 
             elif self.path == '/get_files':
+                # Список доступных тестовых изображений
                 self.send_response(200)
                 self.send_header('Content-type', 'application/json')
                 self.end_headers()
-                # Получаем список файлов из папки, которую знает система
                 files = []
                 test_dir = self.system.test_photo_folder
                 if os.path.exists(test_dir):
@@ -43,6 +55,7 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(json.dumps(files).encode('utf-8'))
 
             elif self.path == '/get_stats':
+                # Текущая статистика: количество фишек, FPS, состояние
                 self.send_response(200)
                 self.send_header('Content-type', 'application/json')
                 self.end_headers()
@@ -50,6 +63,7 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(json.dumps(stats).encode('utf-8'))
 
             elif self.path == '/get_ai_move':
+                # Последний рассчитанный ход AI
                 self.send_response(200)
                 self.send_header('Content-type', 'application/json')
                 self.end_headers()
@@ -64,11 +78,9 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(json.dumps(settings).encode('utf-8'))
 
             elif self.path.startswith('/stream_raw'):
-                # Читаем кадр из системы под замком (безопасно)
                 with self.system.lock:
                     img = self.system.raw_frame
-                # Кодируем в JPEG для браузера
-                _, buf = cv2.imencode('.jpg', img, [int(cv2.IMWRITE_JPEG_QUALITY), 50])
+                _, buf = cv2.imencode('.jpg', img, [int(cv2.IMWRITE_JPEG_QUALITY), CameraConfig.JPEG_QUALITY])
                 self.send_response(200)
                 self.send_header('Content-type', 'image/jpeg')
                 self.end_headers()
@@ -77,7 +89,7 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
             elif self.path.startswith('/stream_processed'):
                 with self.system.lock:
                     img = self.system.processed_frame
-                _, buf = cv2.imencode('.jpg', img, [int(cv2.IMWRITE_JPEG_QUALITY), 50])
+                _, buf = cv2.imencode('.jpg', img, [int(cv2.IMWRITE_JPEG_QUALITY), CameraConfig.JPEG_QUALITY])
                 self.send_response(200)
                 self.send_header('Content-type', 'image/jpeg')
                 self.end_headers()
@@ -140,18 +152,25 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
 
 
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    """Многопоточный сервер, который не блокирует основной поток"""
+    # Многопоточный HTTP сервер - не блокирует основной поток
     pass
 
 
-def run_server(system_instance, port=8000):
-    """Функция запуска сервера"""
+def run_server(system_instance, port=None):
+    # Запуск веб-сервера для взаимодействия с интерфейсом
+    # Используем конфигурируемый порт (по умолчанию из config)
+    if port is None:
+        from config import WEB_SERVER_PORT, WEB_SERVER_HOST
+        port = WEB_SERVER_PORT
+        host = WEB_SERVER_HOST
+    else:
+        host = ''
     try:
-        # Разрешаем повторное использование порта (чтобы не ждать минуту после перезапуска)
+        # Позволяем переиспользовать порт (чтобы не ждать timeout)
         socketserver.ThreadingTCPServer.allow_reuse_address = True
-        server = ThreadedHTTPServer(("", port), RequestHandler)
+        server = ThreadedHTTPServer((host, port), RequestHandler)
 
-        # ВНЕДРЕНИЕ ЗАВИСИМОСТИ: Передаем system внутрь сервера
+        # Внедряем зависимость: передаём систему в сервер
         server.system = system_instance
 
         print(f"Web Interface: http://localhost:{port}")
