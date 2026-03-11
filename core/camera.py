@@ -221,16 +221,58 @@ class CameraSystem:
             return self.latest_move_data
 
     def _validate_human_move_against_rules(self, camera_board_aligned):
-        # Проверяем, что обнаруженный ход человека соответствует правилам шашек
-        if not self.game_logic: 
+        """
+        Оптимизированная проверка: вместо симуляции ВСЕХ ходов,
+        сначала ищем подходящие по координатам start -> end.
+        """
+        if not self.game_logic:
             return True, None
 
+        # Получаем все легальные ходы
         legal_moves = self.game_logic.get_valid_moves(self.human_color)
-        if not legal_moves: 
+        if not legal_moves:
             return False, "NO LEGAL MOVES"
 
-        # Пробуем каждый возможный ход и смотрим, совпадает ли результат с тем, что видит камера
+        # 1. АНАЛИЗ РАЗНИЦЫ (DIFFERENCE ANALYSIS)
+        # Находим координаты, где фишка исчезла (start) и где появилась (end)
+        # Это мгновенная операция (64 сравнения чисел), в отличие от симуляции игры
+        current_board = self.game_logic.board
+        diff_starts = []
+        diff_ends = []
+
+        for r in range(8):
+            for c in range(8):
+                old_val = current_board[r, c]
+                new_val = camera_board_aligned[r, c]
+
+                if old_val == new_val:
+                    continue
+
+                # Фишка исчезла: была моя фигура, стал 0
+                if new_val == 0 and np.sign(old_val) == np.sign(self.human_color):
+                    diff_starts.append((r, c))
+
+                # Фишка появилась: был 0, стала моя фигура
+                elif old_val == 0 and np.sign(new_val) == np.sign(self.human_color):
+                    diff_ends.append((r, c))
+
+        # 2. ФИЛЬТРАЦИЯ (FILTERING)
+        # Выбираем из легальных ходов только те, которые начинаются и заканчиваются
+        # в обнаруженных точках изменения.
+        candidates = []
         for move in legal_moves:
+            m_start = move[0]
+            m_end = move[-1]
+
+            # Ход подходит, если его начало совпадает с исчезнувшей фишкой,
+            # а конец - с появившейся
+            if m_start in diff_starts and m_end in diff_ends:
+                candidates.append(move)
+
+        # 3. ТОЧЕЧНАЯ ПРОВЕРКА (TARGETED CHECK)
+        # Симулируем только отобранные ходы (обычно это всего 1 ход)
+        # Это проверяет правильность взятий (исчезли ли срубленные фишки)
+        for move in candidates:
             temp_game = CheckersGame()
             temp_game.board = np.copy(self.game_logic.board)
             temp_game.make_move(move)
@@ -279,10 +321,10 @@ class CameraSystem:
                     self.stats['error'] = ""
                     self.game_logic.make_move(result)
                     self.game_state = "AI_THINKING"
-                else:
-                    print(f"INVALID MOVE DETECTED: {result}")
-                    self.stats['error'] = f"INVALID: {result}"
-                    self.stats['status'] = "INVALID MOVE"
+                # else:
+                    # print(f"INVALID MOVE DETECTED: {result}")
+                    # self.stats['error'] = f"INVALID: {result}"
+                    # self.stats['status'] = "INVALID MOVE"
 
         # === СОСТОЯНИЕ: AI считает свой ход ===
         elif self.game_state == "AI_THINKING":
